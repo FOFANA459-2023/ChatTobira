@@ -85,19 +85,26 @@ describe("the interpreter's instruction", () => {
 describe("the setup a token locks", () => {
   const setup = translateSetup({ source: "ja", target: "en" });
 
-  it("asks for TEXT, which the translate model will actually produce", () => {
-    // The conversation model this replaced would not: it accepted the setup,
-    // sent setupComplete, and closed the socket 1007 the moment it had to
-    // generate. Measured on this key, 2026-10-09.
-    expect(setup.generationConfig.responseModalities).toEqual(["TEXT"]);
+  it("asks for AUDIO, the only thing the translate model will produce", () => {
+    // It took TEXT on 2026-10-09 and refuses it on 2026-12-16: 1007, "The
+    // requested combination of response modalities (TEXT) is not supported by
+    // the model". No test here can see that change again — LIVE_CHECK=1 on
+    // live-sessions-live.test.ts asks the real thing.
+    expect(setup.generationConfig.responseModalities).toEqual(["AUDIO"]);
   });
 
-  it("asks to hear the source, and nothing about the output", () => {
-    // The translation arrives on outputTranscription without being requested
-    // — measured, not documented — so the client reads it defensively rather
-    // than the setup demanding it.
-    expect(setup.inputAudioTranscription).toBeDefined();
-    expect("outputAudioTranscription" in setup).toBe(false);
+  it("asks for the words of both sides, because the audio is never played", () => {
+    expect(setup.inputAudioTranscription).toEqual({});
+    expect(setup.outputAudioTranscription).toEqual({});
+  });
+
+  it("names the target with the model's own code, and echoes speech already in it", () => {
+    const config = (target: "en" | "zh" | "zh-TW" | "vi") =>
+      translateSetup({ source: "ja", target }).generationConfig.translationConfig;
+    expect(config("en")).toEqual({ targetLanguageCode: "en", echoTargetLanguage: true });
+    expect(config("vi")?.targetLanguageCode).toBe("vi");
+    expect(config("zh")?.targetLanguageCode).toBe("zh-Hans");
+    expect(config("zh-TW")?.targetLanguageCode).toBe("zh-Hant");
   });
 
   it("uses the model built for this, not the one speaking practice uses", () => {
@@ -118,6 +125,7 @@ describe("the setup a token locks", () => {
       "systemInstruction",
       "realtimeInputConfig",
       "inputAudioTranscription",
+      "outputAudioTranscription",
       "sessionResumption",
       "contextWindowCompression",
     ]);
@@ -171,7 +179,15 @@ describe("the setup a token locks", () => {
   it("keeps the generation config to what this model takes", () => {
     // Every extra key here is a chance to 400 the mint, and this model needs
     // none of them: no voice, no thinking budget, no temperature.
-    expect(Object.keys(setup.generationConfig)).toEqual(["responseModalities"]);
+    expect(Object.keys(setup.generationConfig)).toEqual([
+      "responseModalities",
+      "translationConfig",
+    ]);
+    // Only the translate model knows the field; a general one named by
+    // configuration would refuse the whole mint over it.
+    expect(
+      Object.keys(translateSetup({ source: "ja", target: "en", model: "x" }).generationConfig),
+    ).toEqual(["responseModalities"]);
   });
 });
 

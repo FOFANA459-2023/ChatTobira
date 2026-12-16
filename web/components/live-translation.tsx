@@ -453,6 +453,8 @@ export function LiveTranslation({
           <p className="shrink-0 text-sm text-stone-600">
             {live.saving ? (
               "Saving to your chats…"
+            ) : live.saveFailed ? (
+              "Your translation is not saved yet. Keep this page open — it is still trying."
             ) : live.conversationId ? (
               <>
                 Saved to your chats.{" "}

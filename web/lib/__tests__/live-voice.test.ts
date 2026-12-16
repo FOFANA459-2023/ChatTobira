@@ -23,7 +23,9 @@ describe("liveSetup", () => {
     expect(setup.model).toBe(`models/${LIVE_MODEL}`);
     expect(setup.generationConfig.responseModalities).toEqual(["AUDIO"]);
     expect(setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe("Kore");
-    expect(setup.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    // The model closes the connection over this field: "Thinking budget is
+    // not supported for this model".
+    expect("thinkingConfig" in setup.generationConfig).toBe(false);
   });
 
   it("ends a turn after half a second of silence, not the default", () => {
@@ -52,6 +54,14 @@ describe("liveSetup", () => {
 });
 
 describe("liveInstruction", () => {
+  it("lets a followed conversation change language after its first minute", () => {
+    const held = liveInstruction({ level: null, language: "en" });
+    expect(held).toContain("being held in English. Stay in it");
+    const followed = liveInstruction({ level: null, language: "ja", follow: true });
+    expect(followed).not.toContain("Stay in it");
+    expect(followed).toContain("carry on in Japanese");
+  });
+
   it("is a short-turn conversation partner that looks things up instead of pasting sources", () => {
     const text = liveInstruction({ level: "F3", language: "ja", name: "Varlee" });
     expect(text).toContain("Varlee");

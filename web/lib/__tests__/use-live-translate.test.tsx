@@ -308,11 +308,13 @@ describe("when the server refuses the session", () => {
     // are allowed, the fifth ends it.
     for (let i = 0; i < 6; i++) {
       const socket = FakeSocket.all.at(-1)!;
-      act(() => socket.onclose!({ code: 1006, reason: "" }));
-      await waitFor(() => expect(FakeSocket.all.at(-1)!.readyState).not.toBe(3));
+      const before = FakeSocket.all.length;
+      act(() => socket.close(1006));
+      // A connection closes once, so the next drop needs the next connection.
+      if ((result.current.phase as string) === "error") break;
+      await waitFor(() => expect(FakeSocket.all.length).toBeGreaterThan(before));
       act(() => FakeSocket.all.at(-1)!.open());
-      act(() => FakeSocket.all.at(-1)!.receive({ setupComplete: {} }));
-      if (result.current.phase === "error") break;
+      await act(async () => FakeSocket.all.at(-1)!.receive({ setupComplete: {} }));
     }
     await waitFor(() => expect(result.current.phase).toBe("error"));
     expect(minted()).toBeLessThanOrEqual(5);
@@ -320,7 +322,153 @@ describe("when the server refuses the session", () => {
   });
 });
 
+describe("one connection at a time, and none after the end", () => {
+  const minted = () =>
+    fetchMock.mock.calls.filter(([url]) => url === "/api/translate/session").length;
+  it("stops at once, and says so, when the service refuses the setup", async () => {
+    const { result } = await startCapturing();
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+    const socket = FakeSocket.all[0];
+    act(() => socket.open());
+    await act(async () => {
+      socket.readyState = 3;
+      socket.onclose!({
+        code: 1007,
+        reason: "The requested combination of response modalities (TEXT) is not supported",
+      });
+    });
+    await waitFor(() => expect(result.current.phase).toBe("error"));
+    // It used to be tried six times over, twice in parallel, at a minute each.
+    expect(minted()).toBe(1);
+    expect(result.current.error?.message).toMatch(/needs an update/);
+    expect(track.stop).toHaveBeenCalled();
+  });
+
+  it("makes one new connection for a refusal, not two", async () => {
+    await startCapturing();
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+    await act(async () => FakeSocket.all[0].close(1011));
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(2), { timeout: 2_000 });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 700));
+    });
+    expect(minted()).toBe(2);
+  });
+
+  it("opens nothing after End, even with a retry asleep in its backoff", async () => {
+    const { result, socket } = await listen();
+    await act(async () => socket.close(1006));
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+    // The rebuild fails too, so the next attempt is waiting out its pause.
+    await act(async () => FakeSocket.all[1].close(1006));
+    await act(async () => result.current.end());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 900));
+    });
+    expect(minted()).toBe(2);
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(result.current.phase).toBe("ended");
+  });
+
+  it("moves to a new connection when Google says this one is closing", async () => {
+    const { result, socket } = await listen();
+    act(() => socket.receive({ goAway: { timeLeft: "10s" } }));
+    act(() => socket.receive({ goAway: { timeLeft: "5s" } }));
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+    const next = FakeSocket.all[1];
+    act(() => next.open());
+    expect(socket.readyState).not.toBe(3);
+    await act(async () => next.receive({ setupComplete: {} }));
+    expect(socket.readyState).toBe(3);
+    expect(minted()).toBe(2);
+    expect(result.current.phase).toBe("listening");
+  });
+
+  it("uses the minute already paid for, then ends and lets the microphone go", async () => {
+    const { result, socket } = await listen();
+    fetchMock.mockImplementation((url: string) =>
+      url === "/api/translate/session"
+        ? jsonResponse({ error: "quota", message: "That is your hour for today." }, 429)
+        : jsonResponse({ conversationId: 77 }),
+    );
+    await act(async () => socket.receive({ goAway: {} }));
+    await waitFor(() => expect(minted()).toBe(2));
+    expect(result.current.phase).toBe("listening");
+    expect(track.stop).not.toHaveBeenCalled();
+
+    await act(async () => socket.close(1000));
+    await waitFor(() => expect(result.current.phase).toBe("error"));
+    expect(result.current.error).toEqual({
+      kind: "quota",
+      message: "That is your hour for today.",
+    });
+    expect(track.stop).toHaveBeenCalled();
+  });
+
+  it("forgets a session Google will not take back, and starts a fresh one", async () => {
+    const { socket } = await listen();
+    act(() => socket.receive({ sessionResumptionUpdate: { newHandle: "h1" } }));
+    await act(async () => socket.close(1006));
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(2));
+    await act(async () => FakeSocket.all[1].close(1007));
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(3), { timeout: 2_000 });
+    const asked = fetchMock.mock.calls
+      .filter(([url]) => url === "/api/translate/session")
+      .map(([, init]) => JSON.parse(init.body).resume);
+    expect(asked).toEqual([undefined, "h1", undefined]);
+  });
+
+  it("finishes a line that never gets its full stop, once the speaker pauses", async () => {
+    const { result, socket } = await listen();
+    say(socket, "では始めます", "เริ่มกันเลยนะครับ");
+    expect(result.current.segments).toHaveLength(0);
+    await waitFor(() => expect(result.current.segments).toHaveLength(1), { timeout: 4_000 });
+    expect(result.current.pending).toBeNull();
+  }, 8_000);
+
+  it("wakes audio that the browser started asleep", async () => {
+    const resume = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "AudioContext",
+      class extends FakeAudioContext {
+        resume = resume;
+      },
+    );
+    const hook = renderHook(() => useLiveTranslation());
+    act(() => hook.result.current.start({ source: "ja", target: "en" }));
+    // Inside the press itself, before anything has been waited for.
+    expect(resume).toHaveBeenCalled();
+    expect(getUserMedia).not.toHaveBeenCalled();
+  });
+});
+
 describe("ending a session saves it and clears the page", () => {
+  it("never has two saves in the air, so one lecture is one chat", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const { result, socket } = await listen();
+    const usual = fetchMock.getMockImplementation()!;
+    let inAir = 0;
+    let most = 0;
+    fetchMock.mockImplementation(async (url: string, init?: { body: string }) => {
+      if (url !== "/api/translate/segments") return usual(url, init);
+      most = Math.max(most, (inAir += 1));
+      await held;
+      inAir -= 1;
+      return usual(url, init);
+    });
+    for (let i = 0; i < 12; i++) say(socket, `${i}番。`, `This is line number ${i}.`);
+    act(() => result.current.pause());
+    act(() => result.current.end());
+    await act(async () => release());
+    await waitFor(() => expect(result.current.segments).toHaveLength(0));
+    expect(most).toBe(1);
+    expect(saved.flatMap((s) => s.segments.map((x) => x.seq)).sort((a, b) => a - b)).toEqual([
+      ...Array(12).keys(),
+    ]);
+    expect(saved.filter((s) => s.conversationId === undefined)).toHaveLength(1);
+  });
+
   it("writes the transcript, then empties the screen", async () => {
     const { result, socket } = await listen();
     say(socket, "来週までに提出してください。", "Please submit it by next week.");
@@ -410,7 +558,8 @@ describe("ending a session saves it and clears the page", () => {
 
     // Nothing is thrown away on the strength of a save that failed: the text
     // stays on screen, and the retry still has a conversation to land in.
-    await waitFor(() => expect(result.current.saving).toBe(false));
+    await waitFor(() => expect(result.current.saveFailed).toBe(true));
+    expect(result.current.saving).toBe(false);
     expect(result.current.segments).toHaveLength(1);
     expect(result.current.phase).toBe("ended");
   });

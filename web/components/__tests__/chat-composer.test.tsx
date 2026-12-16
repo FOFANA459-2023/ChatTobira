@@ -73,7 +73,7 @@ describe("chat composer", () => {
 
     // The hidden file input is a sibling too, so look at what a student can
     // actually see: question box, attach, mic, send.
-    const visible = [...row.querySelectorAll("input, button")].filter(
+    const visible = [...row.querySelectorAll("input, textarea, button")].filter(
       (el) => el.getAttribute("type") !== "file",
     );
     expect(

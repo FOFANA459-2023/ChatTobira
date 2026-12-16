@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { UIMessage } from "ai";
 
 import type { Citation } from "./retrieval";
+import { isImage } from "./uploads";
 
 /** One saved chat, as the history list shows it. */
 export interface ConversationSummary {
@@ -18,6 +19,8 @@ export interface ChatUpload {
   filename: string;
   status: "uploading" | "reading" | "ready" | "failed";
   detail?: string;
+  /** Where the file's picture is, when it has one. */
+  preview?: string;
   after: number;
 }
 
@@ -43,6 +46,7 @@ interface TranslationSegmentRow {
 interface UploadRow {
   id: number;
   filename: string;
+  content_type?: string;
   status: string;
   error: string | null;
   created_at: string;
@@ -72,6 +76,19 @@ export async function listConversations(
       createdAt: row.created_at,
     }),
   );
+}
+
+/** What a chat is called when nobody has named it: the start of its first
+ * question, on one line however many the question had. */
+export function titleFrom(question: string): string {
+  return question.replace(/\s+/g, " ").trim().slice(0, 60);
+}
+
+/** A message without the empty lines around it. The first line keeps its
+ * indent: a Japanese paragraph opens with a full-width space, and trim()
+ * would take it from the first paragraph and leave it on the rest. */
+export function tidyMessage(text: string): string {
+  return text.trim() ? text.replace(/^(?:[^\S\n]*\n)+/, "").trimEnd() : "";
 }
 
 /** Longest title the sidebar keeps. */
@@ -218,6 +235,7 @@ export function placeUploads(uploads: UploadRow[], messages: MessageRow[]): Chat
         filename: u.filename,
         status: u.status === "failed" ? ("failed" as const) : ("ready" as const),
         detail: u.status === "failed" ? (u.error ?? undefined) : undefined,
+        preview: isImage(u.content_type ?? "") ? `/api/upload/view?id=${u.id}` : undefined,
         after: times.filter((t) => t <= at).length,
       };
     });
@@ -265,7 +283,7 @@ export async function loadConversation(
       .limit(CONVERSATION_MESSAGES),
     supabase
       .from("uploads")
-      .select("id, filename, status, error, created_at")
+      .select("id, filename, content_type, status, error, created_at")
       .eq("conversation_id", id)
       .order("created_at", { ascending: true }),
     // A live translation session keeps what it heard in its own table rather

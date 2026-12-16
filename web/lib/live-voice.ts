@@ -90,6 +90,11 @@ export interface LiveSetupOptions {
    * chat's microphone does not, because it is joining a conversation that is
    * already under way. */
   opening?: boolean;
+  /** The tutor answers in whichever language the student last spoke, rather
+   * than holding one. Set on every connection after the first of a call that
+   * opened that way: without it, each new minute began "this conversation is
+   * in English, stay in it" and turned a Japanese conversation back. */
+  follow?: boolean;
   /** The student's name, so the tutor can use it. */
   name?: string | null;
   /** The conversation so far, typed or spoken, newest last. */
@@ -122,7 +127,7 @@ export function historyBlock(history: LiveTurn[] = []): string {
 
 /** The whole system instruction for a live session. */
 export function liveInstruction(options: LiveSetupOptions): string {
-  const { level, language, name, history, mode = "free", subject, opening } = options;
+  const { level, language, name, history, mode = "free", subject, opening, follow } = options;
   const who = name ? ` The student's name is ${name}.` : "";
 
   // Two different language rules, because the two ways in are different. The
@@ -134,7 +139,9 @@ export function liveInstruction(options: LiveSetupOptions): string {
   const languageRule = opening
     ? `- Open in English, whatever language the rest of the conversation turns out to be in.
 - From your second turn on, speak whichever language the STUDENT is speaking. If they answer in Japanese, carry on in Japanese. If they answer in English, stay in English. Follow them every time it changes, and never ask them to pick a language or comment on which one they used.`
-    : `- The conversation is being held in ${language === "ja" ? "Japanese" : "English"}. Stay in it.
+    : follow
+      ? `- The student is free to use Japanese or English and to change whenever they like. Answer in whichever language they spoke in their LAST turn, every turn. Their most recent turn was in ${language === "ja" ? "Japanese, so carry on in Japanese" : "English, so carry on in English"} until they change. Never ask them to pick a language or comment on which one they used.`
+      : `- The conversation is being held in ${language === "ja" ? "Japanese" : "English"}. Stay in it.
 - If the student asks to switch ("let's speak Japanese", 「英語で話しましょう」), switch at once and stay in the new language until they ask again.`;
 
   const openingRule = opening
@@ -170,10 +177,12 @@ export function liveSetup(options: LiveSetupOptions) {
       speechConfig: {
         voiceConfig: { prebuiltVoiceConfig: { voiceName: options.voice ?? LIVE_VOICE } },
       },
-      // Measured: thinking costs ~60ms to the first audio on a conversational
-      // turn and changed nothing a student would hear. The tool call is what
-      // brings in knowledge, not reasoning.
-      thinkingConfig: { thinkingBudget: 0 },
+      // No thinkingConfig, and it must stay out. This used to pin a budget
+      // of zero for ~60ms; the model has since stopped taking the setting at
+      // all, and closes the connection before saying a word: "1007 Thinking
+      // budget is not supported for this model" (2026-12-16; thinkingLevel
+      // gets the same answer). Every call quietly fell back to the slow
+      // loop. Without it: 0.7-0.9s to the first audio.
     },
     systemInstruction: { parts: [{ text: liveInstruction(options) }] },
     tools: [
