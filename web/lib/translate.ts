@@ -6,7 +6,7 @@
  *
  *   speaking practice            live translation
  *   a student talks in turns     a teacher talks for ninety minutes
- *   the model answers in AUDIO   the model answers in TEXT
+ *   its AUDIO reply is played    only the transcript of its reply is used
  *   it has a retrieval tool      it has none, and must not reach for one
  *   context is a conversation    context is a lecture, and it improves the
  *                                translation of what was said a minute ago
@@ -114,6 +114,9 @@ const BY_CODE = new Map<string, (typeof LANGUAGES)[number]>(
   LANGUAGES.map((l) => [l.code, l]),
 );
 
+/** What the translate model calls a target, where it differs from our code. */
+const TARGET_CODE: Partial<Record<LanguageCode, string>> = { zh: "zh-Hans", "zh-TW": "zh-Hant" };
+
 export function isLanguage(code: string): code is LanguageCode {
   return BY_CODE.has(code);
 }
@@ -190,11 +193,30 @@ export function translateSetup(options: TranslateSetupOptions) {
   return {
     model: `models/${model}`,
     generationConfig: {
-      // TEXT, which this model will actually produce. The conversation model
-      // this replaced would not: it accepted the setup and then closed the
-      // socket 1007 the moment it had to generate, which is why the first
-      // version asked for speech and read the subtitles of it.
-      responseModalities: ["TEXT"],
+      // AUDIO, which nobody will hear, because it is the only thing this
+      // model will produce. It took TEXT when this was first written and has
+      // since stopped: the socket closes 1007 before a word is said, "The
+      // requested combination of response modalities (TEXT) is not supported
+      // by the model" (2026-12-16), and the whole feature was down with it.
+      // The words arrive as the transcript of that audio, asked for below,
+      // and they arrive while the speaker is still talking: 22.0s of lecture,
+      // first words at 3.2s, last at 22.8s.
+      responseModalities: ["AUDIO"],
+      // The model's own switch for the target language. The instruction says
+      // it too, but this is the one the model is built around.
+      //
+      // Echo, because a class here is taught in two languages: without it the
+      // model may say nothing for speech already in the target language, and
+      // a teacher who changes to English for five minutes looks like a
+      // translation that has died.
+      ...(model.includes("translate")
+        ? {
+            translationConfig: {
+              targetLanguageCode: TARGET_CODE[options.target] ?? options.target,
+              echoTargetLanguage: true,
+            },
+          }
+        : {}),
     },
     systemInstruction: { parts: [{ text: translateInstruction(options) }] },
     // No tools. Speaking practice can search the textbooks; an interpreter
@@ -207,11 +229,10 @@ export function translateSetup(options: TranslateSetupOptions) {
     // What the microphone heard: half of what gets saved, and the only way a
     // student can check a translation against what was actually said.
     //
-    // The TRANSLATION is not asked for here and arrives anyway, on
-    // serverContent.outputTranscription, in fragments a few hundred
-    // milliseconds behind each fragment of this one. That is measured rather
-    // than documented, so the client reads both and assumes neither.
     inputAudioTranscription: {},
+    // THE TRANSLATION, as text: serverContent.outputTranscription, in
+    // fragments a second or so behind each fragment of the one above.
+    outputAudioTranscription: {},
     // Google closes a connection every few minutes. Resumption carries the
     // lecture onto the next one with its context intact, which is the whole
     // reason this is a session rather than a series of requests — a resumed

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { ConversationLanguage } from "./conversation";
+import { conversationLanguage, type ConversationLanguage } from "./conversation";
+import { isWrittenInJapanese } from "./language";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -231,6 +232,12 @@ async function requestToken(body: object): Promise<Minted> {
   }
 }
 
+/** The language one spoken turn was in. Shorter than a written question has to
+ * be: 「はい」 is a whole turn in Japanese, and has no Latin letters to weigh. */
+function spokenIn(text: string): ConversationLanguage {
+  return isWrittenInJapanese(text) || !/[A-Za-z]/.test(text) ? "ja" : "en";
+}
+
 /** Above this many seconds left, the account is unmetered (the admin's) and
  * no countdown is shown. */
 const UNMETERED_SECONDS = 24 * 60 * 60;
@@ -279,6 +286,11 @@ function openSocket(
     };
     socket.onerror = () => give(null);
     socket.onclose = (event) => {
+      // Closed before it was ever ready: the provider turned the session
+      // down, and this is the only place its reason is ever seen. It went
+      // unlogged, which is how a setting the model had stopped accepting
+      // looked like nothing more than "the live service is unavailable".
+      if (!settled) console.warn(`live voice refused: ${event.code} ${event.reason}`);
       give(null);
       onClose(socket, event);
     };
@@ -355,6 +367,8 @@ export function useLiveConversation(options: {
   const modeRef = useRef<SpeakingMode | undefined>(undefined);
   const subjectRef = useRef<string | undefined>(undefined);
   const openingRef = useRef(false);
+  /** This call follows the student's language instead of holding one. */
+  const followRef = useRef(false);
   const awaitingRef = useRef(false);
   awaitingRef.current = awaiting;
 
@@ -596,8 +610,25 @@ export function useLiveConversation(options: {
     if (pendingRef.current.assistant.trim()) {
       pending.push({ role: "assistant", text: pendingRef.current.assistant.trim() });
     }
-    const history = [...historyRef.current, ...pending].slice(-MAX_HISTORY);
-    const practice = { mode: modeRef.current, subject: subjectRef.current };
+    const soFar = [...historyRef.current, ...pending];
+    const history = soFar.slice(-MAX_HISTORY);
+    // What language the next minute starts in is read off the conversation,
+    // not remembered from the first minute: a call that opened in English and
+    // moved into Japanese must not be handed back to English sixty seconds
+    // later.
+    const lastSaid = soFar.filter((turn) => turn.role === "user").at(-1)?.text;
+    if (followRef.current) {
+      if (lastSaid) languageRef.current = spokenIn(lastSaid);
+    } else {
+      const held = conversationLanguage(soFar);
+      if (held.source !== "default") languageRef.current = held.language;
+    }
+    const practice = {
+      language: languageRef.current,
+      follow: followRef.current || undefined,
+      mode: modeRef.current,
+      subject: subjectRef.current,
+    };
 
     // One failed attempt used to end the call. A token request that timed
     // out, a 502 from Google, a socket that did not finish its setup — each
@@ -620,8 +651,8 @@ export function useLiveConversation(options: {
       }
       const result = await requestToken(
         useResume && handleRef.current
-          ? { language: languageRef.current, resume: handleRef.current, ...practice }
-          : { language: languageRef.current, history, ...practice },
+          ? { resume: handleRef.current, ...practice }
+          : { history, ...practice },
       );
       if (!activeRef.current) {
         reconnectingRef.current = false;
@@ -806,6 +837,7 @@ export function useLiveConversation(options: {
       modeRef.current = mode;
       subjectRef.current = subject;
       openingRef.current = Boolean(opening);
+      followRef.current = Boolean(opening);
       expiresAtRef.current = 0;
       remainingRef.current = 0;
       handleRef.current = null;

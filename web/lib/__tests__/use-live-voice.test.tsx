@@ -428,6 +428,25 @@ describe("renewing the connection without hanging up", () => {
     expect(next.last("realtimeInput")).toBeDefined();
   }, 10_000);
 
+  it("starts the next minute in the language the student is speaking now", async () => {
+    // Opened in English by the app, as every call from the speaking page is;
+    // the student then speaks Japanese. Told "this conversation is in
+    // English, stay in it", the tutor switched back on them mid-call.
+    renewals(["ok"]);
+    const hook = renderHook(() => useLiveConversation({ onTurn: vi.fn() }));
+    act(() => void hook.result.current.start({ language: "en", history: [], opening: true }));
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+    act(() => FakeSocket.all[0].open());
+    await act(async () => FakeSocket.all[0].receive({ setupComplete: {} }));
+    act(() =>
+      FakeSocket.all[0].receive({
+        serverContent: { inputTranscription: { text: "週末に京都へ行きました。" } },
+      }),
+    );
+    await waitFor(() => expect(sessionCalls()).toHaveLength(2), { timeout: 3000 });
+    expect(JSON.parse(sessionCalls()[1][1].body)).toMatchObject({ language: "ja", follow: true });
+  }, 8_000);
+
   it("opens another connection when the new one fails to set up", async () => {
     renewals(["ok"]);
     const { socket, result } = await connect();

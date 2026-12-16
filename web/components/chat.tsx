@@ -2,7 +2,7 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Answer } from "@/components/answer";
 import { AppShell } from "@/components/app-shell";
@@ -10,10 +10,11 @@ import { FeedbackButtons } from "@/components/feedback-buttons";
 import { AuthPrompt } from "@/components/auth-card";
 import { VoiceInput } from "@/components/voice-input";
 import { VoiceSession } from "@/components/voice-session";
-import { UploadButton, type AttachedFile } from "@/components/upload-button";
+import { UploadButton } from "@/components/upload-button";
+import { attachFile, MAX_FILES, pastedFiles, type AttachedFile } from "@/lib/attach-file";
 import { TRIALS } from "@/lib/trial";
 import { conversationLanguage, type ConversationLanguage } from "@/lib/conversation";
-import type { ChatUpload, ConversationSummary } from "@/lib/history";
+import { tidyMessage, titleFrom, type ChatUpload, type ConversationSummary } from "@/lib/history";
 import type { ShellUser } from "@/lib/shell";
 import type { Citation } from "@/lib/retrieval";
 import type { CourseLevel } from "@/lib/uploads";
@@ -141,6 +142,21 @@ export function Chat({
   const [staged, setStaged] = useState<AttachedFile[]>([]);
   const stagedReading = staged.some((f) => f.status === "uploading" || f.status === "reading");
   const stagedReady = staged.filter((f) => f.status === "ready");
+  /** How many more files this question can carry. One that failed does not
+   * count: it is not going anywhere. */
+  const room = MAX_FILES - staged.filter((f) => f.status !== "failed").length;
+  /** Why a pasted or dropped file was not taken. */
+  const [attachError, setAttachError] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  /** The files that went out with the message being sent, so the tutor is told
+   * which ones "this" means. Read once, like the flag below. */
+  const newUploadsRef = useRef<number[]>([]);
+  const takeNewUploads = () => {
+    const ids = newUploadsRef.current;
+    newUploadsRef.current = [];
+    return ids.length > 0 ? ids : undefined;
+  };
   /** Set for the one request that carries a file with nothing written. */
   const attachmentOnlyRef = useRef(false);
   const takeAttachmentOnly = () => {
@@ -200,7 +216,7 @@ export function Chat({
         : [
             {
               id,
-              title: title?.trim().slice(0, 60) || "Untitled chat",
+              title: titleFrom(title ?? "") || "Untitled chat",
               createdAt: new Date().toISOString(),
             },
             ...all,
@@ -226,7 +242,16 @@ export function Chat({
         uploadIds: uploadsRef.current
           .filter((f) => f.status === "ready")
           .map((f) => f.id)
-          .slice(-4),
+          .slice(-MAX_FILES),
+        // Which of them came with this very message, and which are recent
+        // enough that a follow-up is probably still about them: those the
+        // tutor looks at directly, rather than only reading what was
+        // transcribed from them.
+        newUploadIds: takeNewUploads(),
+        viewUploadIds: uploadsRef.current
+          .filter((f) => f.status === "ready" && f.after >= messagesRef.current.length - 6)
+          .map((f) => f.id)
+          .slice(-MAX_FILES),
         // Read once and cleared: only the request that carried the file alone
         // is flagged, never the student's next, written message.
         attachmentOnly: takeAttachmentOnly(),
@@ -341,6 +366,10 @@ export function Chat({
     setUploads([]);
     setSpokenTurns(new Set());
     setInput("");
+    // With the text that was going to ask about them. They used to stay
+    // behind, and go out with the first question of the new chat.
+    setStaged([]);
+    setAttachError("");
     conversationRef.current = undefined;
     setCurrentId(undefined);
     window.history.replaceState(null, "", "/");
@@ -594,9 +623,75 @@ export function Chat({
     setSpokenTurns((all) => new Set(all).add(spoken.id));
   }, [messages]);
 
-  function submit(event: React.FormEvent) {
+  function updateStaged(id: number, patch: Partial<AttachedFile>) {
+    setStaged((all) => all.map((f) => (f.id === id ? { ...f, ...patch } : f)));
+  }
+
+  /** Files that were pasted or dropped rather than picked. */
+  async function takeFiles(files: File[]) {
+    setAttachError("");
+    if (!authenticated) {
+      setAttachError("Sign in to attach photos, screenshots and PDFs.");
+      return;
+    }
+    const problems = await Promise.all(
+      files.slice(0, Math.max(0, room)).map((file) =>
+        attachFile(file, {
+          level,
+          onAttached: (added) => setStaged((all) => [...all, added]),
+          onUpdate: updateStaged,
+        }),
+      ),
+    );
+    setAttachError(
+      problems.find(Boolean) ??
+        (files.length > room ? `You can send up to ${MAX_FILES} files with one question.` : ""),
+    );
+  }
+
+  // On the document, not the box: a student who takes a screenshot comes back
+  // to a page where nothing has focus, and presses paste.
+  const takeFilesRef = useRef(takeFiles);
+  takeFilesRef.current = takeFiles;
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      if (voiceLiveRef.current) return;
+      const files = pastedFiles(event.clipboardData);
+      if (files.length === 0) return; // text: the box takes it, lines and all
+      event.preventDefault();
+      composerRef.current?.focus();
+      void takeFilesRef.current(files);
+    };
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, []);
+
+  // As tall as what is in it, up to the limit its class sets, and then it
+  // scrolls. Measured from nothing each time, so that it also shrinks.
+  useLayoutEffect(() => {
+    const box = composerRef.current;
+    if (!box) return;
+    box.style.height = "auto";
+    // Two for the border, which scrollHeight leaves out.
+    if (box.scrollHeight > 0) box.style.height = `${box.scrollHeight + 2}px`;
+  }, [input, voiceLive]);
+
+  function onComposerKey(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    // The Enter that accepts a kanji conversion is not a Send. Safari reports
+    // it after composing has ended, and 229 is how it marks it.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    // A phone's keyboard has no Shift+Enter, so there Enter is the new line
+    // and the button is what sends.
+    if (window.matchMedia?.("(hover: none) and (pointer: coarse)").matches) return;
+    submit(event);
+  }
+
+  const carriesFiles = (event: React.DragEvent) => event.dataTransfer.types.includes("Files");
+
+  function submit(event: React.SyntheticEvent) {
     event.preventDefault();
-    const typed = input.trim();
+    const typed = tidyMessage(input);
     if (busy || stagedReading) return;
     if (!typed && stagedReady.length === 0) return;
     // A file sent on its own goes out as just its name, flagged, so the tutor
@@ -604,6 +699,8 @@ export function Chat({
     // file rather than answering a request nobody made.
     const text = typed || stagedReady.map((f) => f.filename).join(", ");
     attachmentOnlyRef.current = !typed;
+    newUploadsRef.current = stagedReady.map((f) => f.id);
+    setAttachError("");
     if (stagedReady.length > 0) {
       // The files join the transcript just above the question they came
       // with, and join the chat's context from this turn on. Written to the
@@ -658,7 +755,31 @@ export function Chat({
         onDelete: deleteChat,
       }}
     >
-    <div className="mx-auto flex h-full min-h-0 w-full min-w-0 max-w-3xl flex-1 flex-col">
+    <div
+      className="relative mx-auto flex h-full min-h-0 w-full min-w-0 max-w-3xl flex-1 flex-col"
+      // Taken over the whole chat, because nobody aims at a text box. And
+      // always taken, even when the file is then refused: left to itself the
+      // browser opens a dropped file in place of the page.
+      onDragOver={(event) => {
+        if (!carriesFiles(event)) return;
+        event.preventDefault();
+        if (!voiceLive) setDragging(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={(event) => {
+        if (!carriesFiles(event)) return;
+        event.preventDefault();
+        setDragging(false);
+        if (!voiceLive) void takeFiles([...event.dataTransfer.files]);
+      }}
+    >
+      {dragging && (
+        <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center rounded-2xl border-2 border-dashed border-stone-400 bg-white/90 text-sm font-medium text-stone-700">
+          Drop photos, screenshots or PDFs here
+        </div>
+      )}
       {/* While a spoken conversation is running, voice takes the screen. The
           transcript is still being written underneath — every turn goes to the
           same conversation — and comes back whole when the student finishes. */}
@@ -823,9 +944,21 @@ export function Chat({
             </ul>
           )}
 
-          <div className="flex gap-2">
-          <input
+          {!voiceLive && attachError && (
+            <p role="alert" className="mb-2 text-xs text-red-700">
+              {attachError}
+            </p>
+          )}
+
+          {/* On a phone the box has a row to itself: beside three buttons it
+              was four words wide, which is no way to write a paragraph. */}
+          <div className="flex flex-wrap items-end gap-2 sm:flex-nowrap">
+          <textarea
+            ref={composerRef}
+            rows={1}
             value={input}
+            onKeyDown={onComposerKey}
+            title="Enter to send, Shift+Enter for a new line"
             onChange={(e) => {
               setInput(e.target.value);
               // Typing IS the switch back to text: the loop stops listening
@@ -844,7 +977,7 @@ export function Chat({
             // signed in — where the upload and microphone buttons sit in this
             // row too — that held the row 16px wider than the screen and
             // pushed Send off the right edge.
-            className="min-w-0 flex-1 rounded-xl border border-stone-300 px-4 py-2.5 text-sm outline-none focus:border-stone-500"
+            className="max-h-48 min-w-0 flex-1 basis-full resize-none sm:basis-0 overflow-y-auto rounded-xl border border-stone-300 px-4 py-2.5 text-sm outline-none focus:border-stone-500"
           />
           {/* Everything except the input is hidden while a spoken
               conversation is running. The controls that matter then are on the
@@ -855,10 +988,9 @@ export function Chat({
             <UploadButton
               defaultLevel={level}
               disabled={busy}
+              room={room}
               onAttached={(file) => setStaged((all) => [...all, file])}
-              onUpdate={(id, patch) =>
-                setStaged((all) => all.map((f) => (f.id === id ? { ...f, ...patch } : f)))
-              }
+              onUpdate={updateStaged}
             />
           )}
           {authenticated && !voiceLive && (
@@ -875,9 +1007,9 @@ export function Chat({
           {!voiceLive && (
             <button
               type="submit"
-              disabled={busy || stagedReading || (input.trim() === "" && stagedReady.length === 0)}
+              disabled={busy || stagedReading || (tidyMessage(input) === "" && stagedReady.length === 0)}
               title={stagedReading ? "Wait until your file has been read" : undefined}
-              className="shrink-0 rounded-xl bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-700 disabled:opacity-50"
+              className="ml-auto shrink-0 rounded-xl bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-700 disabled:opacity-50 sm:ml-0"
             >
               {busy ? "…" : "Send"}
             </button>
@@ -938,8 +1070,22 @@ function UploadCard({
           ? (file.detail ?? "Could not be read")
           : (file.detail ?? "Ready — ask about it");
   return (
+    <div className="ml-auto flex w-fit max-w-[85%] min-w-0 flex-col items-end gap-1.5">
+    {file.status === "ready" && file.preview && (
+      <a
+        href={`/api/upload/view?id=${file.id}`}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={`View ${file.filename}`}
+      >
+        <FilePicture
+          src={file.preview}
+          className="max-h-64 max-w-full rounded-2xl border border-stone-200 object-contain"
+        />
+      </a>
+    )}
     <div
-      className={`ml-auto flex w-fit max-w-[85%] min-w-0 items-center gap-3 rounded-2xl rounded-br-sm border px-3 py-2.5 text-sm shadow-sm ${
+      className={`flex w-fit max-w-full min-w-0 items-center gap-3 rounded-2xl rounded-br-sm border px-3 py-2.5 text-sm shadow-sm ${
         failed ? "border-red-200 bg-red-50 text-red-800" : "border-stone-200 bg-white text-stone-800"
       }`}
     >
@@ -984,6 +1130,28 @@ function UploadCard({
         ×
       </button>
     </div>
+    </div>
+  );
+}
+
+/** The picture itself, so a student can see which screenshot is which. Shows
+ * the fallback, or nothing, when this browser cannot draw it: only Safari
+ * draws an iPhone's .heic. */
+function FilePicture({
+  src,
+  className,
+  fallback = null,
+}: {
+  src: string;
+  className: string;
+  fallback?: React.ReactNode;
+}) {
+  const [broken, setBroken] = useState(false);
+  if (broken) return fallback;
+  return (
+    // Not next/image: these are private, short-lived and already small.
+    // eslint-disable-next-line @next/next/no-img-element
+    <img src={src} alt="" className={className} onError={() => setBroken(true)} />
   );
 }
 
@@ -991,16 +1159,27 @@ function UploadCard({
 function PendingFile({ file, onRemove }: { file: AttachedFile; onRemove: () => void }) {
   const reading = file.status === "uploading" || file.status === "reading";
   const failed = file.status === "failed";
+  const icon = (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="shrink-0">
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5" />
+    </svg>
+  );
   return (
     <li
       className={`flex max-w-full min-w-0 items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
         failed ? "border-red-200 bg-red-50 text-red-800" : "border-stone-200 bg-stone-50 text-stone-700"
       }`}
     >
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="shrink-0">
-        <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-        <path d="M14 3v5h5" />
-      </svg>
+      {file.preview ? (
+        <FilePicture
+          src={file.preview}
+          className="h-10 w-10 shrink-0 rounded-lg object-cover"
+          fallback={icon}
+        />
+      ) : (
+        icon
+      )}
       <span className="min-w-0 truncate font-medium">{file.filename}</span>
       <span className={`shrink-0 ${failed ? "text-red-700" : "text-stone-500"}`}>
         {file.status === "uploading"

@@ -87,9 +87,13 @@ export function systemPrompt(scope: StudyScope, options: PromptOptions = {}): st
     : "";
 
   const uploadRules = hasUploads
-    ? `- The upload is not the knowledge base. It stays attached while the conversation moves on, so when the question is not about it, ignore it and answer from the course material. Never tell a student that something is missing because their upload does not contain it.
+    ? `- When a file is marked "attached to THIS message", the message is about that file: "this", "it", "question 3", "the second one" mean what is in it, even if the conversation was about something else a moment ago. Answer from what the file actually says. Quote its words exactly, and never describe or answer something that is not in it.
+- With more than one file, work out which one they mean from its name and what it says, and say which you are answering about. If the message covers them all, cover them all.
+- A file need not be course material: a screenshot, a sign, a chat, a manga page are all fair questions. Answer about what it is, and bring in the course material only where it helps explain the Japanese in it.
+- If what they ask for is not in the file, or is cut off or too small to read, say exactly that and say what you can see. Never fill the gap with a guess.
+- The upload is not the knowledge base. It stays attached while the conversation moves on, so when the question is not about it, ignore it and answer from the course material. Never tell a student that something is missing because their upload does not contain it.
 - A source marked [your upload] is a file this student uploaded — a photo of their own class materials, homework or notes. Use it as the subject when they ask about it and refer to it by filename, never as "the textbook". Anything marked 手書き is the student's own working and may be wrong: check it against the course material rather than repeating it back as correct, and if it contradicts the textbook, the textbook wins — say so kindly.
-- If an upload's text begins UNREADABLE, the photo was too blurred or cropped to transcribe. Say so and suggest retaking it rather than guessing.
+- If an upload's text begins UNREADABLE, the photo was too blurred or cropped to transcribe in full. Help with what can be read, say what could not be, and suggest retaking it rather than guessing.
 `
     : "";
 
@@ -303,6 +307,8 @@ const UPLOAD_CHAR_BUDGET = 16000;
 export interface AttachedUpload {
   filename: string;
   extracted: string;
+  /** It came with the message being answered, rather than an earlier one. */
+  isNew?: boolean;
 }
 
 /** How a past-paper excerpt names itself: the sitting and the topic it
@@ -333,10 +339,17 @@ export function contextBlock(
   const parts: string[] = [];
   let used = 0;
 
-  for (const upload of uploads) {
+  for (const [index, upload] of uploads.entries()) {
     if (used >= UPLOAD_CHAR_BUDGET) break;
-    const body = upload.extracted.slice(0, UPLOAD_CHAR_BUDGET - used);
-    const part = `--- [your upload] ${upload.filename} ---\n${body}`;
+    // Four files are shared out rather than first come, first served: one
+    // long PDF used to take the whole budget, and the screenshots attached
+    // beside it reached the model as nothing at all. What a short file leaves
+    // over goes to the ones after it.
+    const share = Math.floor((UPLOAD_CHAR_BUDGET - used) / (uploads.length - index));
+    const body = upload.extracted.slice(0, share);
+    const when = upload.isNew ? "attached to THIS message" : "attached earlier in this chat";
+    const cut = body.length < upload.extracted.length ? "\n[the rest of this file is not shown]" : "";
+    const part = `--- [your upload] ${upload.filename} (${when}) ---\n${body}${cut}`;
     parts.push(part);
     used += part.length;
   }

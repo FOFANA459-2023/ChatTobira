@@ -74,7 +74,32 @@ export const ACCEPTED_TYPES = [
   "application/pdf",
 ] as const;
 
-export const ACCEPT_ATTRIBUTE = ACCEPTED_TYPES.join(",");
+/** The picker offers any image — a GIF or a BMP is redrawn as a JPEG in the
+ * browser — and names .heic by its ending as well, which Windows does not
+ * know the type of. */
+export const ACCEPT_ATTRIBUTE = [...ACCEPTED_TYPES, "image/*", ".heic", ".heif"].join(",");
+
+const TYPE_BY_EXTENSION: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  heic: "image/heic",
+  heif: "image/heif",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  pdf: "application/pdf",
+};
+
+/** What a file is, going by its ending when the browser does not say. */
+export function contentTypeOf(filename: string, type: string): string {
+  const stated = type.toLowerCase().split(";")[0].trim();
+  if (stated === "image/jpg" || stated === "image/pjpeg") return "image/jpeg";
+  if (stated === "application/x-pdf") return "application/pdf";
+  if (stated && stated !== "application/octet-stream") return stated;
+  return TYPE_BY_EXTENSION[filename.split(".").at(-1)?.toLowerCase() ?? ""] ?? stated;
+}
 
 /** 10 MB. A phone photo of a worksheet is ~3 MB and a scanned handout ~5 MB,
  * so this clears the real cases with room to spare while keeping the bytes
@@ -83,6 +108,10 @@ export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 export function isAcceptedType(contentType: string): boolean {
   return (ACCEPTED_TYPES as readonly string[]).includes(contentType);
+}
+
+export function isImage(contentType: string): boolean {
+  return contentType.startsWith("image/");
 }
 
 export function isPdf(contentType: string): boolean {

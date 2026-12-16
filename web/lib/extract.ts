@@ -16,15 +16,27 @@ import { isPdf } from "./uploads";
  * corpus should not be able to tell whether a page arrived through the
  * Python pipeline or through a student's phone camera.
  */
-const PROMPT = `Transcribe this Japanese course material into faithful Markdown.
+const PROMPT = `Transcribe this file into faithful Markdown.
 
-It is a page (or a photograph of a page) from a university Japanese course:
-a handout, worksheet, textbook page, slide, or a student's own notes.
+A student of Japanese attached it to a question. Most often it is a page, or a
+photograph of a page, from a university Japanese course: a handout, worksheet,
+textbook page, slide, or their own notes. It can also be anything else they
+want help with: a screenshot of an app, a website or a chat, a manga page, a
+sign, a menu, a letter.
 
 Rules:
-- Transcribe ALL Japanese text exactly as printed or written. Never translate
-  it, never paraphrase it, never "correct" it. Okurigana, particles and
-  punctuation must match the page character for character.
+- Transcribe ALL the text, in whatever language it is in, exactly as printed or
+  written. Never translate it, never paraphrase it, never "correct" it.
+  Okurigana, particles and punctuation must match character for character.
+- Miss nothing. Go over the whole image, including its edges and corners:
+  headings, page numbers, instructions, captions, labels, buttons, small print,
+  handwritten asides, and text at an angle or over a picture. Casual and
+  shortened speech (〜てる, 〜じゃん, なーんだ, っす) is written as it is, not
+  tidied into standard Japanese.
+- Follow the reading order. Vertical text runs right to left, and so do the
+  panels of a manga page: give each panel its own heading (## コマ1), one line
+  per speech bubble with who is speaking when that is clear, then the sounds
+  and handwritten remarks. In a chat screenshot, say who sent each message.
 - Render furigana as 漢字《ふりがな》, attached to the word it annotates.
 - Reproduce tables as Markdown tables, including empty cells. Conjugation
   tables are the most useful thing on a page like this.
@@ -35,7 +47,9 @@ Rules:
   same as the material's printed answer, and a reader must be able to tell
   them apart.
 - Preserve the page's heading structure with Markdown headings.
-- Describe a purely pictorial element in square brackets, e.g. [写真: 家族の絵].
+- Describe a picture in square brackets where it appears, with what a question
+  about it would need: who or what is there and what they are doing, e.g.
+  [写真: 家族が食卓で朝ごはんを食べている]. For a chart, give its values.
 - If the image is too blurred, dark or cropped to read with confidence, say
   so plainly in one line beginning "UNREADABLE:" and transcribe whatever is
   legible. Do not guess at characters you cannot see.
@@ -48,13 +62,24 @@ const MAX_EXTRACTED_CHARS = 24_000;
 
 export class ExtractionError extends Error {}
 
-/** Models that can read an image or a PDF, cheapest first. Only Google is in
- * this list because it is the only provider in this stack that reads files
- * at all — the chat cascade's other tiers are text-only, which is precisely
- * why extraction happens here instead of at question time. */
+/** Models that can read an image or a PDF, most accurate first. Only Google is
+ * in this list because it is the only provider in this stack that reads files
+ * at all — the chat cascade's last tier is text-only, which is why a file is
+ * read here even though the first one also gets to look at it.
+ *
+ * flash-lite used to lead on price. Measured 2026-12-16 on 76 pages drawn at
+ * random from all four textbooks, the past papers and the handouts, half of
+ * them made to look like phone photos: with the prompt of the time it kept 93%
+ * of the characters on a page and fell under 90% on 17 pages; this model with
+ * this prompt keeps 99% and falls under on one. The prompt was most of the
+ * handouts' share — it asked for the Japanese text, and the English
+ * explanations beside it were left out. Every question in the chat is
+ * answered from this text, so this is the wrong call to save on. */
 function visionModels(): string[] {
-  const preferred = process.env.UPLOAD_VISION_MODEL ?? "gemini-3.5-flash-lite";
-  return [preferred, "gemini-3.5-flash"].filter((m, i, all) => all.indexOf(m) === i);
+  const preferred = process.env.UPLOAD_VISION_MODEL ?? "gemini-3.8-flash";
+  return [preferred, "gemini-3.5-flash", "gemini-3.5-flash-lite"].filter(
+    (m, i, all) => all.indexOf(m) === i,
+  );
 }
 
 export async function extractDocument(
@@ -74,6 +99,16 @@ export async function extractDocument(
         model: google(name),
         // Transcription, not composition: any creativity here is an error.
         temperature: 0,
+        // Nor is it reasoning: left to think, 3.8-flash took 8 to 18 seconds
+        // over a page it reads as well in 4 with this off. flash-lite does
+        // not think unless told to, and refuses the setting.
+        ...(name.includes("lite")
+          ? {}
+          : {
+              providerOptions: {
+                google: { thinkingConfig: { thinkingBudget: 0, includeThoughts: false } },
+              },
+            }),
         messages: [
           {
             role: "user",

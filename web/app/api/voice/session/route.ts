@@ -27,6 +27,8 @@ const BodySchema = z.object({
   subject: z.string().max(400).optional(),
   /** Have the tutor take the first turn and greet the student by name. */
   opening: z.boolean().default(false),
+  /** Answer in whichever language the student last spoke. */
+  follow: z.boolean().default(false),
   history: z
     .array(z.object({ role: z.enum(["user", "assistant"]), text: z.string().max(4000) }))
     .max(40)
@@ -75,7 +77,7 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     return Response.json({ error: "bad_request" }, { status: 400 });
   }
-  const { language, history, resume, mode, opening } = parsed.data;
+  const { language, history, resume, mode, opening, follow } = parsed.data;
   const subject = parsed.data.subject ? cleanSubject(parsed.data.subject) : undefined;
 
   const [spent, { data: profile }] = await Promise.all([
@@ -105,6 +107,7 @@ export async function POST(request: Request) {
     mode,
     subject,
     opening,
+    follow,
     name: isAdminEmail(user.email)
       ? null
       : greetingName(user.user_metadata as Record<string, unknown> | undefined),

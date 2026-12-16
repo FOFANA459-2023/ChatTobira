@@ -2,21 +2,10 @@
 
 import { useRef, useState } from "react";
 
-import { createClient } from "@/lib/supabase/client";
-import {
-  ACCEPT_ATTRIBUTE,
-  formatBytes,
-  isAcceptedType,
-  MAX_UPLOAD_BYTES,
-  type CourseLevel,
-} from "@/lib/uploads";
+import { attachFile, MAX_FILES, type AttachedFile } from "@/lib/attach-file";
+import { ACCEPT_ATTRIBUTE, type CourseLevel } from "@/lib/uploads";
 
-export interface AttachedFile {
-  id: number;
-  filename: string;
-  status: "uploading" | "reading" | "ready" | "failed";
-  detail?: string;
-}
+export type { AttachedFile };
 
 /** Attach a photo or PDF of a handout and ask questions about it.
  *
@@ -36,98 +25,31 @@ export interface AttachedFile {
 export function UploadButton({
   defaultLevel,
   disabled,
+  room = MAX_FILES,
   onAttached,
   onUpdate,
 }: {
   defaultLevel?: CourseLevel | null;
   disabled?: boolean;
+  /** How many more files this question can carry. */
+  room?: number;
   onAttached: (file: AttachedFile) => void;
   onUpdate: (id: number, patch: Partial<AttachedFile>) => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [error, setError] = useState("");
 
-  async function handleFile(file: File) {
+  async function handleFiles(files: File[]) {
     setError("");
-    if (!isAcceptedType(file.type)) {
-      setError("Photos and PDFs only for now.");
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setError(`That file is ${formatBytes(file.size)} — the limit is 10 MB.`);
-      return;
-    }
-
-    // 1. Register the upload and get a signed URL to write to. Level rides
-    //    along only as a hint from the student's profile; it is not asked
-    //    for, and the admin sets it for real at review time.
-    const created = await fetch("/api/upload", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        filename: file.name,
-        contentType: file.type,
-        size: file.size,
-        level: defaultLevel ?? undefined,
-      }),
-    });
-
-    if (!created.ok) {
-      const body = (await created.json().catch(() => ({}))) as {
-        error?: string;
-        message?: string;
-      };
-      setError(
-        body.message ??
-          (body.error === "not_signed_in"
-            ? "Sign in to attach your own material."
-            : "That upload could not be started."),
-      );
-      return;
-    }
-
-    const { id, bucket, path, token } = (await created.json()) as {
-      id: number;
-      bucket: string;
-      path: string;
-      token: string;
-    };
-    onAttached({ id, filename: file.name, status: "uploading" });
-
-    // 2. Browser -> Storage directly.
-    const supabase = createClient();
-    const { error: uploadError } = await supabase.storage
-      .from(bucket)
-      .uploadToSignedUrl(path, token, file);
-    if (uploadError) {
-      onUpdate(id, { status: "failed", detail: "Upload interrupted." });
-      return;
-    }
-
-    // 3. Server reads it back once and extracts the text.
-    onUpdate(id, { status: "reading" });
-    const finalized = await fetch("/api/upload", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id }),
-    });
-
-    if (!finalized.ok) {
-      const body = (await finalized.json().catch(() => ({}))) as { reason?: string };
-      onUpdate(id, {
-        status: "failed",
-        detail: body.reason ?? "That file could not be read.",
-      });
-      return;
-    }
-
-    const { unreadable } = (await finalized.json()) as { unreadable?: boolean };
-    onUpdate(id, {
-      status: "ready",
-      detail: unreadable
-        ? "Parts of this were too blurry to read — a clearer photo would help."
-        : undefined,
-    });
+    const problems = await Promise.all(
+      files
+        .slice(0, Math.max(0, room))
+        .map((file) => attachFile(file, { level: defaultLevel, onAttached, onUpdate })),
+    );
+    setError(
+      problems.find(Boolean) ??
+        (files.length > room ? `You can send up to ${MAX_FILES} files with one question.` : ""),
+    );
   }
 
   return (
@@ -136,11 +58,12 @@ export function UploadButton({
         ref={inputRef}
         type="file"
         accept={ACCEPT_ATTRIBUTE}
+        multiple
         className="hidden"
         onChange={(event) => {
-          const file = event.target.files?.[0];
+          const files = [...(event.target.files ?? [])];
           event.target.value = ""; // re-picking the same file must re-fire
-          if (file) void handleFile(file);
+          if (files.length > 0) void handleFiles(files);
         }}
       />
 
@@ -149,7 +72,7 @@ export function UploadButton({
         disabled={disabled}
         onClick={() => inputRef.current?.click()}
         aria-label="Attach a photo or PDF"
-        title="Add a photo or PDF of your class materials or homework"
+        title="Add photos, screenshots or PDFs. You can also paste a screenshot or drop a file here."
         className="relative shrink-0 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-stone-600 hover:bg-stone-100 disabled:opacity-50"
       >
         {/* paperclip */}

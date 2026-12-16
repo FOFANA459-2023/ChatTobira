@@ -6,6 +6,7 @@ import {
   createUIMessageStreamResponse,
   streamText,
   type UIMessage,
+  type ModelMessage,
   type UIMessageChunk,
 } from "ai";
 import { z } from "zod";
@@ -19,7 +20,7 @@ import { pageSpellings } from "@/lib/pages";
 import { isPermanentRefusal, PROVIDER_REFUSED_TEXT } from "@/lib/provider-refusal";
 import { contextSizeFor } from "@/lib/intent";
 import { aspectOf, wantsEverything } from "@/lib/topics";
-import { turnRows } from "@/lib/history";
+import { tidyMessage, titleFrom, turnRows } from "@/lib/history";
 import { contextBlock, recentTurns, systemPrompt, type AttachedUpload } from "@/lib/prompt";
 import {
   acceptBudgetMs,
@@ -52,6 +53,7 @@ import {
   type Turn,
 } from "@/lib/retrieval";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/server";
+import { UPLOAD_BUCKET } from "@/lib/uploads";
 
 export const maxDuration = 60;
 
@@ -78,6 +80,10 @@ const BodySchema = z.object({
   // Files the student attached to this turn. Their extracted text becomes
   // context; the files themselves never leave Storage.
   uploadIds: z.array(z.number().int().positive()).max(4).optional(),
+  // Of those, the ones that came with this very message, which is what "this"
+  // means in it; and the ones recent enough to be worth looking at again.
+  newUploadIds: z.array(z.number().int().positive()).max(4).optional(),
+  viewUploadIds: z.array(z.number().int().positive()).max(4).optional(),
   // The student sent a file and wrote nothing. Their message is just the
   // file's name, so the tutor is told there is no instruction to follow and
   // the corpus is searched with what the file says rather than what it is
@@ -96,12 +102,29 @@ const BodySchema = z.object({
     .optional(),
 });
 
-function textOf(message: UIMessage): string {
+/** The most of a message that is searched with. */
+const MAX_SEARCH_CHARS = 1_500;
+
+/** How much of an attached file goes into the search: its title, its
+ * instructions, its first questions. */
+const FILE_SEARCH_CHARS = 800;
+
+/** The most that is sent to the model as files, before base64 adds a third.
+ * The Worker holds all of it in memory at once. */
+const MAX_VIEW_BYTES = 9 * 1024 * 1024;
+
+/** What one image adds to the prompt. Measured: about 1,100 tokens. */
+const FILE_TOKENS = 1_200;
+
+function rawText(message: UIMessage): string {
   return message.parts
     .filter((p): p is { type: "text"; text: string } => p.type === "text")
     .map((p) => p.text)
-    .join("\n")
-    .trim();
+    .join("\n");
+}
+
+function textOf(message: UIMessage): string {
+  return rawText(message).trim();
 }
 
 /** The conversation, flattened to what retrieval and the language rule read. */
@@ -127,6 +150,8 @@ export async function POST(request: Request) {
     return Response.json({ error: "bad_request" }, { status: 400 });
   }
   const { messages, scope, uploadIds, speaking } = parsed.data;
+  const newUploads = new Set(parsed.data.newUploadIds);
+  const viewUploads = new Set([...newUploads, ...(parsed.data.viewUploadIds ?? [])]);
   const attachmentOnly = Boolean(parsed.data.attachmentOnly && uploadIds?.length);
   let { conversationId } = parsed.data;
 
@@ -146,7 +171,21 @@ export async function POST(request: Request) {
       t.role === "user" ? { ...t, text: withoutLanguageRequest(t.text) } : t,
     ),
   );
-  const question = query.asked;
+  // What the student wrote, as they wrote it. The query has had its request
+  // for a language taken out and its lines run together, which is right for a
+  // search and wrong for the record: a chat reopened the next day showed
+  // their pasted paragraphs as one, with words missing.
+  const question = tidyMessage(
+    messages.filter((message) => message.role === "user").map(rawText).at(-1) ?? "",
+  );
+  // A question that arrives with a file is about the file, not about whatever
+  // the chat was on before it. Read as a follow-up, "what does this say?"
+  // searched the books for the previous question.
+  const broughtFile = newUploads.size > 0;
+  if (broughtFile) query = { ...query, isFollowUp: false, text: query.asked };
+  // Long enough for any question, and for the opening of whatever was pasted
+  // under one. The whole of a pasted essay searches for nothing in particular.
+  query = { ...query, text: query.text.slice(0, MAX_SEARCH_CHARS) };
   if (!question) {
     return Response.json({ error: "empty_question" }, { status: 400 });
   }
@@ -197,7 +236,7 @@ export async function POST(request: Request) {
   // The failure is swallowed so a dead embedding cannot take the request down
   // with it: the corpus is then searched by its words instead (see
   // keywordOnly below). The reason is kept for the log.
-  const embedding = trivial || attachmentOnly
+  const embedding = trivial || attachmentOnly || broughtFile
     ? Promise.resolve(null)
     : clock.time("embed", embedQuery(query.text).catch(noteEmbedFailure));
 
@@ -285,7 +324,7 @@ export async function POST(request: Request) {
     if (!user || conversationId) return conversationId;
     const { data: conversation } = await supabase
       .from("conversations")
-      .insert({ user_id: user.id, scope, title: parsed.data.title ?? question.slice(0, 60) })
+      .insert({ user_id: user.id, scope, title: parsed.data.title ?? titleFrom(question) })
       .select("id")
       .single();
     return (conversation as { id: number } | null)?.id;
@@ -293,17 +332,85 @@ export async function POST(request: Request) {
 
   // Files the student attached to this turn. Read under their own RLS, so
   // one student can never attach another's upload by guessing an id.
-  const fetchAttached = async (): Promise<AttachedUpload[]> => {
+  interface Attached extends AttachedUpload {
+    id: number;
+    contentType: string;
+    size: number;
+    path: string;
+  }
+  const fetchAttached = async (): Promise<Attached[]> => {
     if (!user || !uploadIds || uploadIds.length === 0) return [];
     const { data: rows } = await supabase
       .from("uploads")
-      .select("filename, extracted")
+      .select("id, filename, extracted, content_type, size_bytes, storage_path")
       .in("id", uploadIds)
       .not("extracted", "is", null);
-    return ((rows ?? []) as { filename: string; extracted: string }[]).map((r) => ({
-      filename: r.filename,
-      extracted: r.extracted,
-    }));
+    return (
+      (rows ?? []) as {
+        id: number;
+        filename: string;
+        extracted: string;
+        content_type: string;
+        size_bytes: number;
+        storage_path: string;
+      }[]
+    )
+      .map((r) => ({
+        id: r.id,
+        filename: r.filename,
+        extracted: r.extracted,
+        contentType: r.content_type,
+        size: r.size_bytes,
+        path: r.storage_path,
+        isNew: newUploads.has(r.id),
+      }))
+      // The database returns them in no order at all. The ones this message
+      // brought come first, in the order they were attached — "the second
+      // photo" — and then the rest, newest first.
+      .sort((a, b) =>
+        a.isNew !== b.isNew ? (a.isNew ? -1 : 1) : a.isNew ? a.id - b.id : b.id - a.id,
+      );
+  };
+
+  /** The files themselves, for the model that can look at them. The text taken
+   * from a page is most of it and never quite all of it: which word is
+   * circled, what the picture shows, the scribble in the margin. Never worth
+   * failing an answer over — without them it is answered from the text. */
+  const fetchFiles = async (
+    files: Attached[],
+  ): Promise<{ filename: string; mediaType: string; data: Uint8Array }[]> => {
+    const service = serviceClient();
+    if (!service || speaking) return [];
+    let room = MAX_VIEW_BYTES;
+    const wanted = files.filter((file) => {
+      if (!viewUploads.has(file.id) || file.size > room) return false;
+      room -= file.size;
+      return true;
+    });
+    const got = await Promise.all(
+      wanted.map(async (file) => {
+        try {
+          const { data: blob } = await withDeadline(
+            service.storage.from(UPLOAD_BUCKET).download(file.path),
+            4_000,
+            "file_timeout",
+          );
+          if (!blob || blob.size === 0) return null;
+          return {
+            filename: file.filename,
+            mediaType: file.contentType,
+            data: new Uint8Array(await blob.arrayBuffer()),
+          };
+        } catch (error) {
+          console.error(
+            `chat: upload ${file.id} could not be opened to look at:`,
+            error instanceof Error ? error.message : error,
+          );
+          return null;
+        }
+      }),
+    );
+    return got.filter((file) => file !== null);
   };
 
   // Atomic in SQL, so parallel requests cannot double-spend. An exhausted
@@ -335,22 +442,33 @@ export async function POST(request: Request) {
   );
   conversationId = persistedId ?? conversationId;
   if (quotaVerdict) return quotaVerdict;
+  // Started now so that it overlaps the search instead of following it.
+  const opening = fetchFiles(attached);
 
+  /** What the ranked search looks for, which is the question unless a file
+   * came with it. */
+  let searchText = query.text;
   // Search the corpus with what the file says. Its opening lines — a
   // worksheet's title, its instructions, its first questions — name the
   // topic and the grammar far better than "IMG_2041.jpg" does.
   let fileVector: number[] | null = null;
-  if (attachmentOnly) {
+  if (attachmentOnly || broughtFile) {
     const fileText = attached
-      .map((upload) => upload.extracted)
+      .filter((upload) => attachmentOnly || upload.isNew)
+      .map((upload) => upload.extracted.slice(0, FILE_SEARCH_CHARS))
       .join(" ")
       .replace(/[#*|>`_-]+/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 800);
-    if (fileText) {
-      query = { ...query, text: fileText };
-      fileVector = await clock.time("embed", embedQuery(fileText).catch(noteEmbedFailure));
+      .slice(0, FILE_SEARCH_CHARS);
+    // What was asked leads, when something was: "explain this" finds nothing
+    // by itself, and with the page beside it finds the grammar on the page.
+    const search = attachmentOnly ? fileText : `${query.text}\n${fileText}`.trim();
+    if (search) {
+      if (attachmentOnly) query = { ...query, text: fileText };
+      searchText = search;
+      trivial = false;
+      fileVector = await clock.time("embed", embedQuery(search).catch(noteEmbedFailure));
     } else {
       // Nothing readable came out of it: answer from the file alone.
       trivial = true;
@@ -376,7 +494,11 @@ export async function POST(request: Request) {
   // roughly the same vector every time anyone types it, so a cache keyed on
   // the question alone would answer this student's "why?" with the answer to
   // a classmate's, from a conversation they never had.
-  const cacheable = attached.length === 0 && !query.isFollowUp;
+  //
+  // Asked for, not found: a file that could not be fetched still means the
+  // question was about a file, and "what does this say?" answered without one
+  // is the last thing a classmate should be served.
+  const cacheable = !uploadIds?.length && !query.isFollowUp;
 
   let vectorLiteral: string | null = null;
   let chunks: RetrievedChunk[] = [];
@@ -449,8 +571,8 @@ export async function POST(request: Request) {
       // below drops what is not about the question and keeps one page per
       // passage. Same round trip either way.
       (queryVector
-        ? retrieve(db, queryVector, tokensForQuery(query.text), scope, 14)
-        : retrieveByKeywords(db, tokensForQuery(query.text), scope, 14)
+        ? retrieve(db, queryVector, tokensForQuery(searchText), scope, 14)
+        : retrieveByKeywords(db, tokensForQuery(searchText), scope, 14)
       ).then(
         (rows) => ({ ok: true as const, rows }),
         () => ({ ok: false as const, rows: [] as RetrievedChunk[] }),
@@ -502,7 +624,7 @@ export async function POST(request: Request) {
     // conclusion — one embedding, on the minority of turns that need it.
     // Not without an embedding: the second ask is a second embed, and the
     // provider that refused the first will refuse it too.
-    if (!keywordOnly && !byPage.length && isThinResult(chunks)) {
+    if (!keywordOnly && !broughtFile && !byPage.length && isThinResult(chunks)) {
       const broadened = broadenQuery(query.text, divisions, aspect);
       if (broadened && broadened !== query.text) {
         const retry = await clock.time(
@@ -520,7 +642,7 @@ export async function POST(request: Request) {
     // than a thin search: the student is still asking about the same thing,
     // which is what "follow-up" means. Appended, never prepended — a fresh
     // hit that did convince still outranks it.
-    if (conversation.dependsOnHistory && isThinResult(chunks)) {
+    if (conversation.dependsOnHistory && !broughtFile && isThinResult(chunks)) {
       chunks = merge(chunks, recallContext(contextKey));
     }
   }
@@ -530,7 +652,7 @@ export async function POST(request: Request) {
   // the grounding: the turn before it may have had six passages of textbook
   // in front of the model, and "why?" was answered with none. The pages cost
   // nothing to keep and are exactly what the follow-up is about.
-  if (chunks.length === 0 && conversation.dependsOnHistory) {
+  if (chunks.length === 0 && conversation.dependsOnHistory && !broughtFile) {
     chunks = recallContext(contextKey);
   }
 
@@ -627,6 +749,7 @@ export async function POST(request: Request) {
       : undefined,
   })}\n\n=== SOURCE MATERIAL ===\n${contextBlock(context, attached)}`;
   const modelMessages = await convertToModelMessages(recentTurns(messages));
+  const files = await opening;
 
   const groq = createGroq({ apiKey: process.env.GROQ_API_KEY });
   const google = createGoogleGenerativeAI({ apiKey: process.env.GOOGLE_API_KEY });
@@ -643,7 +766,7 @@ export async function POST(request: Request) {
     label: string;
     start: (signal: AbortSignal) => ReturnType<typeof streamText>;
   }[] = [];
-  const chatOptions = { system, messages: modelMessages, temperature: 0.3 };
+  const chatOptions = { system, temperature: 0.3 };
 
   // What this turn will cost, so a tier that cannot take it is skipped rather
   // than discovered. Measured: an oversized prompt costs seven seconds to be
@@ -653,7 +776,7 @@ export async function POST(request: Request) {
     estimateTokens(system) +
     modelMessages.reduce(
       (total, message) => total + estimateTokens(JSON.stringify(message.content)),
-      0,
+      files.length * FILE_TOKENS,
     );
 
   // Which models, in which order, for this KIND of turn. A spoken turn and a
@@ -666,7 +789,11 @@ export async function POST(request: Request) {
   const deepAnswer =
     !speaking && (wantsEverything(query.text) || query.topics.length > 0);
 
-  const task = speaking ? "voice_turn" : deepAnswer ? "chat_deep" : "chat_answer";
+  // The same goes for a question about a page the student has attached, which
+  // is a page to be read closely whatever the question is.
+  const careful = deepAnswer || files.length > 0;
+
+  const task = speaking ? "voice_turn" : careful ? "chat_deep" : "chat_answer";
   const route = routeModels(task, {
     promptTokens,
     hasDeepSeek: Boolean(process.env.DEEPSEEK_API_KEY),
@@ -689,7 +816,7 @@ export async function POST(request: Request) {
       // does deepseek-v4-flash behind it; both take around 27 seconds where
       // flash-lite takes six. That is the trade, and it is only worth making
       // on the questions that need it.
-      google: deepAnswer ? process.env.CHAT_DEEP_MODEL : process.env.FALLBACK_MODEL,
+      google: careful ? process.env.CHAT_DEEP_MODEL : process.env.FALLBACK_MODEL,
     },
   });
 
@@ -711,6 +838,9 @@ export async function POST(request: Request) {
         streamText({
           model: clientFor[provider](model),
           ...chatOptions,
+          // Only Google looks at files. The others are given the text taken
+          // from them, which is in the prompt either way.
+          messages: provider === "google" ? withFiles(modelMessages, files) : modelMessages,
           // Only ever set where the router measured it to matter. The chat
           // tiers leave it undefined: flash-lite spends 0-97 tokens reasoning
           // on these prompts anyway, and pinning a budget it does not need
@@ -791,7 +921,7 @@ export async function POST(request: Request) {
   // that refuses. See ACCEPT_BUDGET_MS: a stalled provider used to hold the
   // whole turn until the route's own 60s ceiling killed it, and the student
   // got nothing where a fallback would have got them an answer.
-  const budget = acceptBudgetMs(Boolean(speaking), promptTokens, deepAnswer);
+  const budget = acceptBudgetMs(Boolean(speaking), promptTokens, careful);
 
   for (const tier of tiers) {
     const controller = new AbortController();
@@ -888,6 +1018,27 @@ export async function POST(request: Request) {
     headers: setCookie ? { "Set-Cookie": setCookie } : undefined,
   });
 
+}
+
+/** The conversation with the student's files put in front of their last
+ * message, each one named so it can be matched to its transcription. */
+function withFiles(
+  messages: ModelMessage[],
+  files: { filename: string; mediaType: string; data: Uint8Array }[],
+): ModelMessage[] {
+  const at = messages.findLastIndex((message) => message.role === "user");
+  const last = messages[at];
+  if (files.length === 0 || last?.role !== "user") return messages;
+  const said =
+    typeof last.content === "string" ? [{ type: "text" as const, text: last.content }] : last.content;
+  const shown = files.flatMap((file) => [
+    {
+      type: "text" as const,
+      text: `[The file ${file.filename} itself. Its transcription is in the source material; where the two disagree, trust what you can see here.]`,
+    },
+    { type: "file" as const, data: file.data, mediaType: file.mediaType },
+  ]);
+  return messages.with(at, { ...last, content: [...shown, ...said] });
 }
 
 /** Serve a cache hit in the same UI-message-stream shape as a live answer. */
